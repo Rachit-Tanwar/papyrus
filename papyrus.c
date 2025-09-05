@@ -1,8 +1,13 @@
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _GNU_SOURCE // defined above includes because includes are dependant on these 
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h> // defines constants like STDIN_FILENO
 #include <termios.h> // terminal i/o interfaces
+#include <sys/types.h>
 #include <sys/ioctl.h>
 #include <errno.h>
 #include <ctype.h>
@@ -23,10 +28,19 @@ enum editorKey{
 };
 
 // data section
+typedef struct erow {
+  int size;
+  char  *chars;
+}erow;
+
 struct editorConfig {
-  inr cx, cy;
+  int cx, cy;
+  int rowoff;
+  int coloff;
   int screenrows;
   int screencols;
+  int numrows;
+  erow *row;
   struct termios orig_termios;
 };
 
@@ -78,7 +92,7 @@ int editorReadKey(){
       die("read");
     }
   }
-  if (c == ''\x1b') {
+  if (c == '\x1b') {
     char seq[3];
 
     if (read(STDIN_FILENO, &seq[0], 1) != 1) {
@@ -89,7 +103,7 @@ int editorReadKey(){
     }
     if (seq[0] == '[') {
       if (seq[1] >= '0' && seq[1] <= '9') {
-        if (read(STDIN_FILENO, seq[2], 1) != 1) {
+        if (read(STDIN_FILENO, &seq[2], 1) != 1) {
           return '\x1b';
         }
         if (seq[2] == '~') {
@@ -174,6 +188,40 @@ int getWindowSize(int *rows, int *cols){
   }
 }
 
+// row operations
+
+void editorAppendRow(char *s, size_t len){
+  E.row = realloc(E.row, sizeof(erow) * (E.numrows + 1));
+
+  int at = E.numrows; 
+  E.row[at].size = len;
+  E.row[at].chars = malloc(len + 1);
+  memcpy(E.row[at].chars, s, len);
+  E.row[at].chars[len] = '\0';
+  E.numrows++;
+}
+
+// file i/o
+
+void editorOpen(char *filename){
+  FILE *fp = fopen(filename, "r");
+  if (!fp) {
+    die("fopen");
+  }
+
+  char *line = NULL;
+  size_t linecap = 0;
+  ssize_t linelen;
+  while ((linelen = getline(&line, &linecap, fp)) != -1){
+    while (linelen > 0 && (line[linelen - 1] == '\n' || line[linelen - 1] == '\r')) {
+      linelen--;
+    }
+    editorAppendRow(line, linelen);
+  }
+  free(line);
+  fclose(fp);
+}
+
 // append buffer
 
 struct abuf{
@@ -200,18 +248,48 @@ void abFree(struct abuf *ab){
 
 // output section 
 
+void editorScroll(){
+  if (E.cy < E.rowoff) {
+    E.rowoff = E.cy;
+  }
+  if (E.cy >= E.rowoff + E.screenrows) {
+    E.rowoff = E.cy - E.screenrows + 1;
+  }
+  if (E.cx < E.coloff) {
+    E.coloff = E.cx;
+  }
+  if (E.cx >= E.coloff + E.screencols) {
+    E.coloff = E.cx - E.screencols + 1;
+  }
+}
+
 void editorDrawRows(struct abuf *ab){
   int y = 0;
   for (y = 0; y<E.screenrows; y++) {
-    abAppend(ab, "~", 1);
-
+    int filerow = y + E.rowoff;
+    if (filerow >= E.numrows) {
+      abAppend(ab, "~", 1);
+    }
+    else {
+      int len = E.row[filerow].size - E.coloff;
+      if (len < 0) {
+        len = 0;
+      }
+      if (len > E.screencols) {
+        len = E.screencols;
+      }
+      abAppend(ab, &E.row[filerow].chars[E.coloff], len);
+    }
     abAppend(ab, "\x1b[K", 3);
     if (y < E.screenrows - 1) {
       abAppend(ab, "\r\n", 2);
     }
   }
 }
+
 void editorRefreshScreen(){
+  editorScroll();
+
   struct abuf ab = ABUF_INIT;
 
   abAppend(&ab, "\x1b[?25l", 6);
@@ -220,7 +298,7 @@ void editorRefreshScreen(){
   editorDrawRows(&ab);
 
   char buffer[32];
-  snprintf(buffer, sizeof(buffer), "\x1b[%d;%dH"\x1b[%);
+  snprintf(buffer, sizeof(buffer), "\x1b[%d;%dH", (E.cy - E.rowoff) + 1, (E.cx - E.coloff) + 1);
   abAppend(&ab, buffer, strlen(buffer));
 
   abAppend(&ab, "\x1b[?25h", 6);
@@ -232,14 +310,20 @@ void editorRefreshScreen(){
 // input section
 
 void editorMoveCursor(int key){
+  erow *row = (E.cy >= E.numrows) ? NULL : &E.row[E.cy];
+
   switch (key) {
     case ARROW_LEFT:
       if (E.cx != 0) {
         E.cx--;
       }
+      else if (E.cy > 0) {
+        E.cy--;
+        E.cx = E.row[E.cy].size;
+      }
       break;
     case ARROW_DOWN:
-      if (E.cx != E.screencols -1) {
+      if (E.cy < E.numrows) {
         E.cy++;
       }
       break;
@@ -249,10 +333,20 @@ void editorMoveCursor(int key){
       }
       break; 
     case ARROW_RIGHT:
-      if (E.cy != E.screenrows - 1) {
+      if (row && E.cx < row->size) {
         E.cx++;
       }
+      else if (row && E.cx == row->size) {
+        E.cy++;
+        E.cx = 0;
+      }
       break;
+  }
+
+  row = (E.cy >= E.numrows) ? NULL : &E.row[E.cy];
+  int rowlen = row ? row->size : 0;
+  if (E.cx > rowlen) {
+    E.cx = rowlen;
   }
 }
 
@@ -298,14 +392,21 @@ void editorProcessKeypress(){
 void initEditor(){
   E.cx = 0;
   E.cy = 0;
+  E.rowoff = 0;
+  E.coloff = 0;
+  E.numrows = 0;
+  E.row = NULL;
   if (getWindowSize(&E.screenrows, &E.screencols) == -1) {
     die("getWindowSize");
   }
 }
 
-int main(){
+int main(int argc, char *argv[]){
   enableRawMode();
   initEditor();
+  if (argc >= 2) {
+    editorOpen(argv[1]);
+  }
 
   while(1){
     editorRefreshScreen();
