@@ -254,7 +254,7 @@ void editorInsertRow(int at, char *s, size_t len){
     return;
   }
   E.row = realloc(E.row, sizeof(erow) * (E.numrows + 1));
-  memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (E.numrows - a))
+  memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (E.numrows - at));
 
   E.row[at].size = len;
   E.row[at].chars = malloc(len + 1);
@@ -597,7 +597,7 @@ char *editorPrompt(char *prompt){
     else if (!iscntrl(c) && c < 128) {
       if (buflen == buffsize - 1) {
         buffsize *= 2;
-        buffer = realloc(buffer, buffsize)
+        buffer = realloc(buffer, buffsize);
       }
       buffer[buflen++] = c;
       buffer[buflen] = '\0';
