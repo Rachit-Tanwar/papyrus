@@ -33,12 +33,28 @@ enum editorKey{
   PAGE_DOWN
 };
 
+enum editorHighlight{
+  HL_NORMAL = 0,
+  HL_NUMBER,
+  HL_MATCH
+};
+
+#define HL_HIGHLIGHT_NUMBERS (1<<0)
+
 // data section
+
+struct editorSyntax {
+  char *filetype;
+  char **filematch;
+  int flags;
+};
+
 typedef struct erow {
   int size;
   int rsize;
   char *chars;
   char *render;
+  unsigned int *hl;
 }erow;
 
 struct editorConfig {
@@ -53,11 +69,26 @@ struct editorConfig {
   int dirty;
   char *filename;
   char statusmsg[80];
+  struct editorSyntax *syntax;
   time_t statusmsg_time;
   struct termios orig_termios;
 };
 
 struct editorConfig E;
+
+/* filetypes */
+
+char *C_HL_extensions[] = {".c", ".h", ".cpp", NULL};
+
+struct editorSyntax HLDB[] = {
+  {
+    "c",
+    C_HL_extensions,
+    HL_HIGHLIGHT_NUMBERS
+  },
+};
+
+#define HLDB_ENTRIES (sizeof(HLDB)/sizeof(HLDB[0]))
 
 /* prototypes */
 
@@ -207,6 +238,50 @@ int getWindowSize(int *rows, int *cols){
   }
 }
 
+/* syntax highlighting */
+
+int is_separator(int c){}
+return isspace(c) || c == '\0' || strchr(",.()+-/)=~%<>[];", c) != NULL;
+
+void editorUpdateSyntax(erow *row){
+  row->hl = realloc(row->hl, row->rsize);
+  memset(row->hl, HL_NORMAL, row->size);
+
+  if (E.syntax == NULL) {
+    return;
+  }
+
+  int prev_sep = 1;
+
+  int i = 0;
+  while (i < row->size) {
+    char c = row->render[i];
+    unsigned char prev_hl = (i > 0) ? row->hl[i - 1] : HL_NORMAL;
+
+    if (E.syntax->flags & HL_HIGHLIGHT_NUMBERS) {
+      if ((isdigit(c) && (prev_sep || prev_hl == HL_NUMBER)) || c == '.' && prev_hl == HL_NUMBER) {
+        row->hl[i] = HL_NUMBER;
+        i++;
+        prev_sep = 0;
+        continue;
+      }
+    }
+    prev_sep = is_separator(c);
+    i++;
+  }
+}
+
+int editorSyntaxtoColour(int hl){
+  switch (hl) {
+    case HL_NUMBER:
+      return 31;
+    case HL_MATCH:
+      return 34;
+    default:
+      return 37;
+  }
+}
+
 // row operations
 
 int editorRowCxtoRx(erow *row, int cx){
@@ -263,6 +338,8 @@ void editorUpdateRow(erow *row){
   }
   row->render[idx] = '\0';
   row->rsize = idx;
+
+  editorUpdateSyntax(row);
 }
 
 void editorInsertRow(int at, char *s, size_t len){
@@ -279,6 +356,7 @@ void editorInsertRow(int at, char *s, size_t len){
 
   E.row[at].rsize = 0;
   E.row[at].render = NULL;
+  E.row[at].hl = NULL;
   editorUpdateRow(&E.row[at]);
 
   E.numrows++;
@@ -288,6 +366,7 @@ void editorInsertRow(int at, char *s, size_t len){
 void editorFreeRow(erow *row){
   free(row->render);
   free(row->chars);
+  free(row->hl);
 }
 
 void editorDelRow(int at){
@@ -455,6 +534,15 @@ void editorFindCallback(char *query, int key){
   static int last_match = -1;
   static int direction = 1;
 
+  static int saved_hl_line;
+  static char *saved_hl = NULL;
+
+  if (saved_hl) {
+    memcpy(E.row[saved_hl_line].hl, saved_hl, E.row[saved_hl_line].rsize);
+    free(saved_hl);
+    saved_hl = NULL;
+  }
+
   if (key == '\r' || key == '\x1b') {
     last_match = -1;
     direction = 1;
@@ -470,7 +558,7 @@ void editorFindCallback(char *query, int key){
     last_match = -1;
     direction = 1;
   }
-  
+
   if (last_match == -1) {
     direction = 1;
   }
@@ -489,9 +577,14 @@ void editorFindCallback(char *query, int key){
     char *match = strstr(row->render, query);
     if (match){
       last_match = current
-      E.cy = current;
+        E.cy = current;
       E.cx = editorRowRxtoCx(row, match - row->render);
       E.rowoff = E.numrows;
+
+      saved_hl_line = current;
+      saved_hl = malloc(row->rsize);
+      memcpy(saved_hl, row->hl, row->rsize);
+      memset(&row->hl[match - row->render], HL_MATCH, strlen(query));
       break;
     }
   }
@@ -508,10 +601,10 @@ void editorFind(){
     free(query);
   }
   else {
-  E.cx = saved_cx;
-  E.cy = saved_cy ;
-  E.coloff = saved_coloff;
-  E.rowoff = saved_rowoff;
+    E.cx = saved_cx;
+    E.cy = saved_cy ;
+    E.coloff = saved_coloff;
+    E.rowoff = saved_rowoff;
   }
 }
 
@@ -576,7 +669,30 @@ void editorDrawRows(struct abuf *ab){
       if (len > E.screencols) {
         len = E.screencols;
       }
-      abAppend(ab, &E.row[filerow].render[E.coloff], len);
+      char *c =  &E.row[filerow].render[E.coloff];
+      unsigned char *hl = &E.row[filerow].hl[E.coloff]; 
+      int current_colour = -1;
+      int j;
+      for (j = 0; j < len ; j++) {
+        if (hl[j] == HL_NORMAL) {
+          if (current_colour != -1) {
+            abAppend(ab, "\x1b[39m", 5);
+            current_colour = -1;
+          }
+          abAppend(ab, &c[j], 1);
+        }
+        else {
+          int colour = editorSyntaxtoColour(hl[j]);
+          if (colour != current_colour) {
+            current_colour = colour;
+            char buffer[16];
+            int clen = snprintf(buffer, sizeof(buffer), "\x1b[%dm", colour);
+            abAppend(ab, buffer, clen)
+          }
+          abAppend(ab, &c[j], 1);
+        }
+      }
+      abAppend(ab, "\x1b[39m", 5);
     }
     abAppend(ab, "\x1b[K", 3);
     abAppend(ab, "\r\n", 2);
@@ -587,7 +703,7 @@ void editorDrawStatusBar(struct abuf *ab){
   abAppend(ab, "\x1b[7m", 4);
   char status[80], rstatus[80];
   int len = snprintf(status, sizeof(status), "%.20s - %d lines %s", E.filename ? E.filename : "[No Name]", E.numrows, E.dirty ? "(modified)" : "");
-  int rlen = snprintf(rstatus, sizeof(rstatus), "%d/%d", E.cy + 1, E.numrows);
+  int rlen = snprintf(rstatus, sizeof(rstatus), "%s | %d/%d", E.syntax ? E.syntax->filetype : "no ft", E.cy + 1, E.numrows);
   if (len > E.screencols) {
     len = E.screencols;
   }
@@ -658,7 +774,7 @@ char *editorPrompt(char *prompt, void (*callback)(char *, int)){
   while (1) {
     editorSetStatusMsg(prompt, buffer);
     editorRefreshScreen();
-    
+
     int c = editorReadKey();
     if (c == DEL_KEY || c == CTRL_KEY('h') || c == BACKSPACE) {
       if (buflen != 0) {
@@ -833,7 +949,8 @@ void initEditor(){
   E.filename = NULL;
   E.statusmsg[0] = '\0';
   E.statusmsg_time = 0;
-  
+  E.syntax = NULL;
+
   if (getWindowSize(&E.screenrows, &E.screencols) == -1) {
     die("getWindowSize");
   }
